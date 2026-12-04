@@ -923,9 +923,15 @@ def _wake_cycle(
     # The press is CONSUMED here (report.clear()) rather than delivered: the
     # server saw no request, so reporting it would double-count a press we
     # already resolved on-device.
+    # nav_painted is the digest of the page a press just put on glass this
+    # cycle; nav_digests holds it and the digest of the page navigated away
+    # from. Both stay empty when no press was served locally.
+    nav_painted = ""
+    nav_digests: set[str] = set()
     if cache is not None:
         press = report.pending()
         if press is not None:
+            left = cache.current_page_digest
             local = cache.local_nav(press.name)
             if local is not None:
                 try:
@@ -937,6 +943,19 @@ def _wake_cycle(
                     status.state = "idle"
                     status.last_error = None
                     status.last_paint_at = time.time()
+                    nav_painted = cache.current_page_digest
+                    if nav_painted:
+                        status.last_digest = nav_painted
+                        nav_digests = {nav_painted, left} - {""}
+                    # The ETag is deliberately NOT moved to the new page here.
+                    # The server promotes the reported page (deck_page_id
+                    # below) to the live frame only when it holds a warm
+                    # render of it no older than the live slot. When it does
+                    # not, the live frame is still the page just left, and an
+                    # ETag for the new page would fetch a 200 for the old one
+                    # and paint it over the press. The pre-nav ETag gets a 304
+                    # there; when the server did promote, the 200 branch below
+                    # recognises the page already on glass and skips it.
 
     # --- frame GET ---
     # A pending press rides the query so the server acts before it responds.
@@ -1001,6 +1020,24 @@ def _wake_cycle(
         status.state = "idle"
         status.last_error = None
         _play_album_if_due(cache, status, paint_fn)
+    elif code == 200 and isinstance(body, dict) and _live_digest(body) in nav_digests:
+        # A press was served from the cache this cycle, and the server's live
+        # frame is either that same page (it promoted the reported page:
+        # painting again would be a second refresh of identical pixels) or the
+        # page just left (it did not promote: painting would put the old page
+        # back over the press). Neither is downloaded or painted. Adopting the
+        # ETag makes later polls 304 until the server really has something
+        # new, which is where a 304 to the pre-nav ETag leaves things too.
+        if _live_digest(body) == nav_painted:
+            log.info("frame is the page just served locally; not repainting")
+        else:
+            log.info("frame is still the page just left; keeping the press on glass")
+        status.state = "idle"
+        status.last_error = None
+        if etag and etag != config.rest.last_frame_etag:
+            config = with_rest_updates(config, last_frame_etag=etag)
+            save_config(config, config_path)
+        _play_album_if_due(cache, status, paint_fn)
     elif code == 200 and isinstance(body, dict):
         url = body.get("url")
         if not isinstance(url, str) or not url:
@@ -1045,7 +1082,7 @@ def _wake_cycle(
         # without repeatedly postponing it, or a chatty dashboard would
         # starve playback forever.
         if cache is not None:
-            cache.note_network_frame()
+            cache.note_network_frame(render_id=render_id if isinstance(render_id, str) else None)
     else:
         log.warning("frame GET unexpected status=%d body=%r", code, body)
 
@@ -1129,6 +1166,12 @@ def _wake_cycle(
             cache.sync_collection(client, token)
 
     return config, next_poll, False
+
+
+def _live_digest(body: dict[str, Any]) -> str:
+    """The frame announcement's render_id as a bare digest, or ""."""
+    render_id = body.get("render_id")
+    return render_id.strip().strip('"') if isinstance(render_id, str) else ""
 
 
 def _play_album_if_due(

@@ -397,13 +397,20 @@ class CacheManager:
             return None
         return self._decoded(self._collection_cache, frame.digest, frame.bytes, "album frame")
 
-    def note_network_frame(self, now: float | None = None) -> None:
+    def note_network_frame(self, now: float | None = None, render_id: str | None = None) -> None:
         """A one-off network frame just painted over the album.
 
         The album resumes at its **existing** deadline rather than a fresh
         interval from now, so repeated dashboard frames cannot keep pushing
         playback out indefinitely. Only an album frame moves the deadline.
+
+        When the frame is one of the bound deck's pages (a timer advance, a
+        push, a server-side nav), the local nav position follows it, so the
+        next press navigates from the page on glass rather than from the last
+        page this client served itself. A frame that matches no page leaves
+        the position alone.
         """
+        self._follow_network_page(render_id)
         if self._player is None or self._collection is None:
             return
         now = time.time() if now is None else now
@@ -417,9 +424,35 @@ class CacheManager:
             return None
         return self._collection.playback.interval_s
 
+    def _follow_network_page(self, render_id: str | None) -> None:
+        if self._deck is None or not isinstance(render_id, str):
+            return
+        digest = render_id.strip().strip('"')
+        if not digest:
+            return
+        # Two pages can carry identical bytes. If the page we are already on
+        # matches, stay put rather than jumping to the first page that does.
+        if self.current_page_digest == digest:
+            return
+        for page in self._deck.pages:
+            if page.digest == digest:
+                if page.page_id != self._current_page_id:
+                    log.info("deck: network frame is page %s; nav follows it", page.page_id)
+                self._current_page_id = page.page_id
+                return
+
     @property
     def current_page_id(self) -> str:
         return self._current_page_id
+
+    @property
+    def current_page_digest(self) -> str:
+        """Frame digest of the deck page this client believes is on glass,
+        or "" when there is no deck or no position yet."""
+        if self._deck is None:
+            return ""
+        page = self._deck.page(self._current_page_id)
+        return page.digest if page is not None else ""
 
     @property
     def has_deck(self) -> bool:

@@ -382,3 +382,60 @@ def test_disabled_manager_does_nothing(tmp_path: Path) -> None:
     assert not mgr.has_deck
     assert client.downloads == []
     assert mgr.note_status_response({"deck": {"version": "v9"}}) == (False, False)
+
+
+# --- nav position follows the page on glass ------------------------------------
+
+
+def test_network_deck_frame_moves_the_nav_position(tmp_path: Path) -> None:
+    """A timer advance or push paints a deck page over the network. The next
+    press must navigate from THAT page, not from the last page this client
+    served itself, or "next" on the last page repaints the page on glass."""
+    mgr = _manager(tmp_path)
+    client = FakeClient(deck=(200, _deck_body()), blobs={DA: FRAME_A, DB: FRAME_B})
+    mgr.sync_deck(client, "TOK")
+    assert mgr.current_page_id == "home"
+
+    mgr.note_network_frame(render_id=DB)  # the server advanced to "next"
+    assert mgr.current_page_id == "next"
+    assert mgr.local_nav("left") is not None
+    assert mgr.current_page_id == "home"
+
+
+def test_network_frame_outside_the_deck_keeps_the_position(tmp_path: Path) -> None:
+    mgr = _manager(tmp_path)
+    client = FakeClient(deck=(200, _deck_body()), blobs={DA: FRAME_A, DB: FRAME_B})
+    mgr.sync_deck(client, "TOK")
+    mgr.local_nav("right")
+
+    mgr.note_network_frame(render_id=DC)  # a one-off dashboard, not a deck page
+    assert mgr.current_page_id == "next"
+    mgr.note_network_frame()  # no render id at all
+    assert mgr.current_page_id == "next"
+
+
+def test_current_page_digest_tracks_local_nav(tmp_path: Path) -> None:
+    mgr = _manager(tmp_path)
+    assert mgr.current_page_digest == ""
+    client = FakeClient(deck=(200, _deck_body()), blobs={DA: FRAME_A, DB: FRAME_B})
+    mgr.sync_deck(client, "TOK")
+    assert mgr.current_page_digest == DA
+    mgr.local_nav("right")
+    assert mgr.current_page_digest == DB
+
+
+def test_network_frame_prefers_the_current_page_when_pages_share_bytes(tmp_path: Path) -> None:
+    """Two pages with identical bytes share a digest. A network frame with
+    that digest must not pull the position back to the first of them when the
+    current page already matches."""
+    body = json.loads(_deck_body())
+    for page in body["pages"]:
+        page["digest"] = DA
+        page["bytes"] = len(FRAME_A)
+    mgr = _manager(tmp_path)
+    mgr.sync_deck(FakeClient(deck=(200, json.dumps(body)), blobs={DA: FRAME_A}), "TOK")
+    assert mgr.local_nav("right") is not None
+    assert mgr.current_page_id == "next"
+
+    mgr.note_network_frame(render_id=DA)
+    assert mgr.current_page_id == "next"

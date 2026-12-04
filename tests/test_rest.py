@@ -1156,3 +1156,172 @@ def test_locally_served_press_is_not_reported_as_a_button_action(
     assert session.calls[0]["params"]["deck_page_id"] == "next"
     assert status_body["deck_page_id"] == "next"
     assert status_body["deck_version"] == "v1"
+
+
+# --- local deck nav and the frame ETag -----------------------------------------
+
+
+def _synced_cache(tmp_path: Path):  # type: ignore[no-untyped-def]
+    from tests.test_cache_sync import DA, DB, FRAME_A, FRAME_B, FakeClient, _deck_body, _manager
+
+    mgr = _manager(tmp_path / "cache")
+    mgr.sync_deck(FakeClient(deck=(200, _deck_body()), blobs={DA: FRAME_A, DB: FRAME_B}), "TOK")
+    return mgr, DA, DB
+
+
+def _press_right_cycle(  # type: ignore[no-untyped-def]
+    tmp_path: Path, cache, frame: FakeResponse, last_frame_etag: str
+):
+    """One wake cycle with a "right" press the cached deck answers locally
+    (home -> next), then a frame GET answered by ``frame``. No render download
+    is queued, so a cycle that tries one fails on the unexpected request."""
+    cfg = _config(device_token="TOK", last_frame_etag=last_frame_etag)
+    cfg_path = tmp_path / "config.toml"
+    save_config(cfg, cfg_path)
+
+    session = FakeSession()
+    session.queue("GET", f"{BASE}/device/pi_png/frame", frame)
+    session.queue(
+        "POST", f"{BASE}/device/pi_png/status", FakeResponse(200, {"deck": {"version": "v1"}})
+    )
+    client = RestClient(SERVER_URL, session=session)  # type: ignore[arg-type]
+
+    report = ButtonReport(seed=3)
+    report.set("right")
+    paints: list[Image] = []
+    status = _status()
+    new_cfg, _next, _exit = _wake_cycle(
+        client, cfg, status, lambda img, _s: paints.append(img), cfg_path, report, cache
+    )
+    return session, paints, new_cfg, cfg_path, status
+
+
+def test_local_nav_keeps_the_pre_nav_etag_and_a_304_leaves_the_press(tmp_path: Path) -> None:
+    """The server promotes a reported deck page only when it has a warm render
+    of it. When it does not, the live frame is still the page just left: the
+    pre-nav ETag gets a 304 and the press stays on glass. (This test used to
+    assert the frame GET carried the NEW page's ETag; that turned this very
+    case into a 200 for the old page, painted over the press.)"""
+    cache, da, db = _synced_cache(tmp_path)
+    session, paints, new_cfg, cfg_path, status = _press_right_cycle(
+        tmp_path, cache, FakeResponse(304), f'"{da}"'
+    )
+
+    assert len(paints) == 1  # painted once, from the cache
+    frame_call = session.calls[0]
+    assert frame_call["headers"]["If-None-Match"] == f'"{da}"'
+    assert frame_call["params"]["deck_page_id"] == "next"
+    assert "button" not in frame_call["params"]  # consumed locally, not reported
+    assert cache.current_page_id == "next"
+    assert status.last_digest == db  # what is on glass
+    assert new_cfg.rest.last_frame_etag == f'"{da}"'
+    assert parse_toml(cfg_path.read_text()).rest.last_frame_etag == f'"{da}"'
+
+
+def test_promoted_page_already_on_glass_is_not_painted_twice(tmp_path: Path) -> None:
+    """The server promoted the reported page, so the frame GET answers 200 for
+    the page the press just painted. It is neither downloaded nor painted
+    again, and its ETag is adopted so the next poll answers 304."""
+    cache, da, db = _synced_cache(tmp_path)
+    frame = FakeResponse(
+        200,
+        _frame_body(url=f"http://srv:8765/renders/{db}.png", render_id=db),
+        headers={"ETag": f'"{db}"'},
+    )
+    session, paints, new_cfg, cfg_path, status = _press_right_cycle(
+        tmp_path, cache, frame, f'"{da}"'
+    )
+
+    assert len(paints) == 1  # the local paint only
+    assert [c["url"] for c in session.calls if c["method"] == "GET"] == [
+        f"{BASE}/device/pi_png/frame"
+    ]  # no render download
+    assert session.calls[0]["headers"]["If-None-Match"] == f'"{da}"'
+    assert cache.current_page_id == "next"
+    assert status.state == "idle"
+    assert status.last_digest == db
+    assert new_cfg.rest.last_frame_etag == f'"{db}"'
+    assert parse_toml(cfg_path.read_text()).rest.last_frame_etag == f'"{db}"'
+
+
+def test_frame_for_the_page_just_left_does_not_undo_the_press(tmp_path: Path) -> None:
+    """The server did not promote the reported page and the held ETag does not
+    match its live frame (here: none held), so the frame GET answers 200 for
+    the page the press navigated away from. Painting it would put the old page
+    back and move the position with it: two refreshes and a lost press."""
+    cache, da, db = _synced_cache(tmp_path)
+    frame = FakeResponse(
+        200,
+        _frame_body(url=f"http://srv:8765/renders/{da}.png", render_id=da),
+        headers={"ETag": f'"{da}"'},
+    )
+    session, paints, new_cfg, _cfg_path, status = _press_right_cycle(tmp_path, cache, frame, "")
+
+    assert len(paints) == 1
+    assert [c["url"] for c in session.calls if c["method"] == "GET"] == [
+        f"{BASE}/device/pi_png/frame"
+    ]
+    assert cache.current_page_id == "next"
+    assert status.last_digest == db
+    # Same end state as a 304 to the pre-nav ETag: later polls stay quiet.
+    assert new_cfg.rest.last_frame_etag == f'"{da}"'
+
+
+def test_new_network_frame_after_a_local_nav_still_paints(tmp_path: Path) -> None:
+    """Only the two pages involved in the press are skipped. Anything else the
+    server has (a push that landed meanwhile) is a real frame and paints."""
+    from tests.test_cache_sync import DC
+
+    cache, da, _db = _synced_cache(tmp_path)
+    cfg = _config(device_token="TOK", last_frame_etag=f'"{da}"')
+    cfg_path = tmp_path / "config.toml"
+    save_config(cfg, cfg_path)
+
+    frame_url = f"http://srv:8765/renders/{DC}.png"
+    session = FakeSession()
+    session.queue(
+        "GET",
+        f"{BASE}/device/pi_png/frame",
+        FakeResponse(200, _frame_body(url=frame_url, render_id=DC), headers={"ETag": f'"{DC}"'}),
+    )
+    session.queue("GET", frame_url, FakeResponse(200, _png_bytes(32, 32)))
+    session.queue(
+        "POST", f"{BASE}/device/pi_png/status", FakeResponse(200, {"deck": {"version": "v1"}})
+    )
+    client = RestClient(SERVER_URL, session=session)  # type: ignore[arg-type]
+
+    report = ButtonReport(seed=3)
+    report.set("right")
+    paints: list[Image] = []
+    status = _status()
+    new_cfg, _next, _exit = _wake_cycle(
+        client, cfg, status, lambda img, _s: paints.append(img), cfg_path, report, cache
+    )
+
+    assert len(paints) == 2  # the press, then the new frame
+    assert status.last_digest == DC
+    assert new_cfg.rest.last_frame_etag == f'"{DC}"'
+    assert cache.current_page_id == "next"  # not a deck page: position kept
+
+
+def test_network_deck_frame_moves_local_nav_position(tmp_path: Path) -> None:
+    cache, _da, db = _synced_cache(tmp_path)
+    cfg = _config(device_token="TOK", last_frame_etag="")
+    cfg_path = tmp_path / "config.toml"
+    save_config(cfg, cfg_path)
+
+    frame_url = f"http://srv:8765/renders/{db}.png"
+    session = FakeSession()
+    session.queue(
+        "GET",
+        f"{BASE}/device/pi_png/frame",
+        FakeResponse(200, _frame_body(url=frame_url, render_id=db), headers={"ETag": f'"{db}"'}),
+    )
+    session.queue("GET", frame_url, FakeResponse(200, _png_bytes(32, 32)))
+    session.queue(
+        "POST", f"{BASE}/device/pi_png/status", FakeResponse(200, {"deck": {"version": "v1"}})
+    )
+    client = RestClient(SERVER_URL, session=session)  # type: ignore[arg-type]
+
+    _wake_cycle(client, cfg, _status(), _paint_noop, cfg_path, None, cache)
+    assert cache.current_page_id == "next"
